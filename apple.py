@@ -1,8 +1,8 @@
 """App Store Connect Analytics Reports API -> daily rows.
 
-Flow (Apple's model): one ONGOING report request per app (created once),
-then each day Apple publishes report *instances* with gzipped TSV *segments*.
-First data appears 24-48h after the request is created.
+Flow (Apple's model): an ONGOING report request (new days) and a ONE_TIME_SNAPSHOT request
+(history) per app, created once; Apple then publishes report *instances* with gzipped TSV
+*segments*. Each request's first data appears 24-48h after it is created.
 """
 import csv, gzip, io, os, time
 from collections import defaultdict
@@ -67,43 +67,48 @@ def fetch(days=14):
     app = c.get("/apps", **{"filter[bundleId]": BUNDLE_ID})[0]
     app_id = app["id"]
 
+    # ONGOING = new days from now on; ONE_TIME_SNAPSHOT = the history before that. Apple builds each in 24-48h.
     reqs = c.get(f"/apps/{app_id}/analyticsReportRequests")
-    ongoing = [r for r in reqs if r["attributes"]["accessType"] == "ONGOING"]
-    if not ongoing:
-        c.post("/analyticsReportRequests", {"data": {
-            "type": "analyticsReportRequests",
-            "attributes": {"accessType": "ONGOING"},
-            "relationships": {"app": {"data": {"type": "apps", "id": app_id}}},
-        }})
-        print("iOS: created ONGOING report request; Apple needs 24-48h before the first data.")
-        return {}
-    req_id = ongoing[0]["id"]
+    have = {r["attributes"]["accessType"]: r["id"] for r in reqs}
+    for access in ("ONGOING", "ONE_TIME_SNAPSHOT"):
+        if access not in have:
+            have[access] = c.post("/analyticsReportRequests", {"data": {
+                "type": "analyticsReportRequests",
+                "attributes": {"accessType": access},
+                "relationships": {"app": {"data": {"type": "apps", "id": app_id}}},
+            }})["id"]
+            print(f"iOS: created {access} report request; Apple needs 24-48h before its data.")
 
-    totals = defaultdict(lambda: defaultdict(float))  # date -> metric -> value
-    for rep in c.get(f"/analyticsReportRequests/{req_id}/reports"):
-        kind = REPORTS.get(rep["attributes"]["name"])
-        if not kind:
-            continue
-        for inst in c.get(f"/analyticsReports/{rep['id']}/instances", **{"filter[granularity]": "DAILY"})[:days]:
-            for seg in c.get(f"/analyticsReportInstances/{inst['id']}/segments"):
-                raw = requests.get(seg["attributes"]["url"], timeout=60).content
-                text = gzip.decompress(raw).decode("utf-8")
-                for row in csv.DictReader(io.StringIO(text), delimiter="\t"):
-                    d = row.get("Date", "").strip()
-                    if not d:
-                        continue
-                    t = totals[d]
-                    if kind == "engagement":
-                        ev = row.get("Event", "").strip().lower()
-                        n = _col(row, "counts", "count")
-                        if ev == "impression":
-                            t["impressions"] += n
-                        elif ev == "page view":
-                            t["page_views"] += n
-                    elif kind == "downloads":
-                        dtype = row.get("Download Type", "").lower()
-                        if "first" in dtype:  # first-time downloads, not redownloads/updates
-                            t["downloads"] += _col(row, "counts", "count")
-                    elif kind == "sessions":
-                        t["active"] += _col(row, "unique devices")
+    # Each request is summed on its own; per date, ONGOING wins over the snapshot, so no day counts twice.
+    part = {a: defaultdict(lambda: defaultdict(float)) for a in have}
+    for access, req_id in have.items():
+        for rep in c.get(f"/analyticsReportRequests/{req_id}/reports"):
+            kind = REPORTS.get(rep["attributes"]["name"])
+            if not kind:
+                continue
+            insts = c.get(f"/analyticsReports/{rep['id']}/instances", **{"filter[granularity]": "DAILY"})
+            for inst in insts[: days if access == "ONGOING" else 120]:
+                for seg in c.get(f"/analyticsReportInstances/{inst['id']}/segments"):
+                    raw = requests.get(seg["attributes"]["url"], timeout=60).content
+                    text = gzip.decompress(raw).decode("utf-8")
+                    for row in csv.DictReader(io.StringIO(text), delimiter="\t"):
+                        d = row.get("Date", "").strip()
+                        if not d:
+                            continue
+                        t = part[access][d]
+                        if kind == "engagement":
+                            ev = row.get("Event", "").strip().lower()
+                            n = _col(row, "counts", "count")
+                            if ev == "impression":
+                                t["impressions"] += n
+                            elif ev == "page view":
+                                t["page_views"] += n
+                        elif kind == "downloads":
+                            dtype = row.get("Download Type", "").lower()
+                            if "first" in dtype:  # first-time downloads, not redownloads/updates
+                                t["downloads"] += _col(row, "counts", "count")
+                        elif kind == "sessions":
+                            t["active"] += _col(row, "unique devices")
+    totals = dict(part.get("ONE_TIME_SNAPSHOT", {}))
+    totals.update(part.get("ONGOING", {}))
     return totals
