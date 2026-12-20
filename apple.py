@@ -1,0 +1,109 @@
+"""App Store Connect Analytics Reports API -> daily rows.
+
+Flow (Apple's model): one ONGOING report request per app (created once),
+then each day Apple publishes report *instances* with gzipped TSV *segments*.
+First data appears 24-48h after the request is created.
+"""
+import csv, gzip, io, os, time
+from collections import defaultdict
+
+import jwt  # PyJWT[crypto]
+import requests
+
+API = "https://api.appstoreconnect.apple.com/v1"
+BUNDLE_ID = os.environ.get("IOS_BUNDLE_ID", "com.tali.notes")
+
+# report name -> what we take from it
+REPORTS = {
+    "App Store Discovery and Engagement Standard": "engagement",
+    "App Downloads Standard": "downloads",
+    "App Sessions Standard": "sessions",
+}
+
+
+def _token():
+    now = int(time.time())
+    return jwt.encode(
+        {"iss": os.environ["ASC_ISSUER_ID"], "iat": now, "exp": now + 1100, "aud": "appstoreconnect-v1"},
+        os.environ["ASC_PRIVATE_KEY"],
+        algorithm="ES256",
+        headers={"kid": os.environ["ASC_KEY_ID"], "typ": "JWT"},
+    )
+
+
+class Client:
+    def __init__(self):
+        self.s = requests.Session()
+        self.s.headers["Authorization"] = f"Bearer {_token()}"
+
+    def get(self, path, **params):
+        url = path if path.startswith("http") else API + path
+        out = []
+        while url:
+            r = self.s.get(url, params=params, timeout=30)
+            r.raise_for_status()
+            j = r.json()
+            out += j["data"] if isinstance(j["data"], list) else [j["data"]]
+            url, params = j.get("links", {}).get("next"), None
+        return out
+
+    def post(self, path, body):
+        r = self.s.post(API + path, json=body, timeout=30)
+        r.raise_for_status()
+        return r.json()["data"]
+
+
+def _col(row, *names):
+    """Apple's column names vary slightly between reports; match loosely."""
+    low = {k.strip().lower(): v for k, v in row.items()}
+    for n in names:
+        if n in low and low[n] not in ("", None):
+            return float(low[n])
+    return 0.0
+
+
+def fetch(days=14):
+    c = Client()
+    app = c.get("/apps", **{"filter[bundleId]": BUNDLE_ID})[0]
+    app_id = app["id"]
+
+    reqs = c.get(f"/apps/{app_id}/analyticsReportRequests")
+    ongoing = [r for r in reqs if r["attributes"]["accessType"] == "ONGOING"]
+    if not ongoing:
+        c.post("/analyticsReportRequests", {"data": {
+            "type": "analyticsReportRequests",
+            "attributes": {"accessType": "ONGOING"},
+            "relationships": {"app": {"data": {"type": "apps", "id": app_id}}},
+        }})
+        print("iOS: created ONGOING report request; Apple needs 24-48h before the first data.")
+        return {}
+    req_id = ongoing[0]["id"]
+
+    totals = defaultdict(lambda: defaultdict(float))  # date -> metric -> value
+    for rep in c.get(f"/analyticsReportRequests/{req_id}/reports"):
+        kind = REPORTS.get(rep["attributes"]["name"])
+        if not kind:
+            continue
+        for inst in c.get(f"/analyticsReports/{rep['id']}/instances", **{"filter[granularity]": "DAILY"})[:days]:
+            for seg in c.get(f"/analyticsReportInstances/{inst['id']}/segments"):
+                raw = requests.get(seg["attributes"]["url"], timeout=60).content
+                text = gzip.decompress(raw).decode("utf-8")
+                for row in csv.DictReader(io.StringIO(text), delimiter="\t"):
+                    d = row.get("Date", "").strip()
+                    if not d:
+                        continue
+                    t = totals[d]
+                    if kind == "engagement":
+                        ev = row.get("Event", "").strip().lower()
+                        n = _col(row, "counts", "count")
+                        if ev == "impression":
+                            t["impressions"] += n
+                        elif ev == "page view":
+                            t["page_views"] += n
+                    elif kind == "downloads":
+                        dtype = row.get("Download Type", "").lower()
+                        if "first" in dtype:  # first-time downloads, not redownloads/updates
+                            t["downloads"] += _col(row, "counts", "count")
+                    elif kind == "sessions":
+                        t["active"] += _col(row, "unique devices")
+    return totals
