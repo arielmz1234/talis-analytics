@@ -1,17 +1,15 @@
-"""Merge both stores into one Google Sheet tab ("daily"), keeping 90 days.
+"""Merge both stores into one Google Sheet tab ("daily"), keeping all history (the widget shows all-time totals).
 
 Schema (one row per date x platform), stable so the widget can rely on it:
 date | platform | impressions | page_views | downloads | active | retained_7d
 """
 import json, os, sys, traceback
-from datetime import date, timedelta
 
 import gspread
 
 import apple, play
 
 COLS = ["date", "platform", "impressions", "page_views", "downloads", "active", "retained_7d"]
-KEEP_DAYS = 90
 
 
 def main():
@@ -34,8 +32,9 @@ def main():
             traceback.print_exc()
             failed.append(platform)
 
-    cutoff = (date.today() - timedelta(days=KEEP_DAYS)).isoformat()
-    rows = sorted((r for r in data.values() if str(r["date"]) >= cutoff), key=lambda r: (str(r["date"]), r["platform"]))
+    rows = sorted(data.values(), key=lambda r: (str(r["date"]), r["platform"]))
+    if ws.row_count < len(rows) + 1:
+        ws.resize(rows=len(rows) + 50)
     ws.clear()
     ws.update([COLS] + [[r.get(c, 0) for c in COLS] for r in rows], "A1")
     print(f"wrote {len(rows)} rows; failed: {failed or 'none'}")
