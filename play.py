@@ -26,7 +26,11 @@ def _months(n=2):
 def _read(blob):
     raw = blob.download_as_bytes()
     text = raw.decode("utf-16") if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else raw.decode("utf-8-sig")
-    return list(csv.DictReader(io.StringIO(text)))
+    rows = list(csv.DictReader(io.StringIO(text)))
+    print(f"Android columns {blob.name}: {list(rows[0].keys()) if rows else 'empty'}")
+    for r in rows[-2:]:
+        print("   sample:", dict(r))
+    return rows
 
 
 def _find(bucket, prefix, ym):
@@ -52,6 +56,10 @@ def fetch():
     creds = service_account.Credentials.from_service_account_info(json.loads(os.environ["GCP_SA_JSON"]))
     bucket = storage.Client(credentials=creds, project=creds.project_id).bucket(os.environ["PLAY_BUCKET"])
 
+    names = [b.name for b in bucket.list_blobs() if PKG in b.name]
+    print(f"Android files with {PKG}: {len(names)}")
+    for n in sorted(names)[-60:]:
+        print("  ", n)
     totals = defaultdict(lambda: defaultdict(float))
     for ym in _months():
         for b in _find(bucket, "stats/installs/", ym):
