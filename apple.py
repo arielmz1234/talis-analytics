@@ -1,8 +1,8 @@
 """App Store Connect Analytics Reports API -> daily rows.
 
-Flow (Apple's model): an ONGOING report request (new days) and a ONE_TIME_SNAPSHOT request
-(history) per app, created once; Apple then publishes report *instances* with gzipped TSV
-*segments*. Each request's first data appears 24-48h after it is created.
+Flow (Apple's model): one ONGOING report request per app (created once),
+then each day Apple publishes report *instances* with gzipped TSV *segments*.
+First data appears 24-48h after the request is created.
 """
 import csv, gzip, io, os, time
 from collections import defaultdict
@@ -79,26 +79,19 @@ def fetch(days=14):
             }})["id"]
             print(f"iOS: created {access} report request; Apple needs 24-48h before its data.")
 
-    # Each request is summed on its own; per date, ONGOING wins over the snapshot, so no day counts twice.
+    # Each request is summed on its own, then merged below, so no day counts twice.
     part = {a: defaultdict(lambda: defaultdict(float)) for a in have}
-    seen_cols, seen_vals = {}, defaultdict(set)  # diagnostics printed at the end of the run
     for access, req_id in have.items():
         for rep in c.get(f"/analyticsReportRequests/{req_id}/reports"):
             kind = REPORTS.get(rep["attributes"]["name"])
-            print(f"iOS report [{access}]: {rep['attributes']['name']} -> {kind or 'skipped'}")
             if not kind:
                 continue
             insts = c.get(f"/analyticsReports/{rep['id']}/instances", **{"filter[granularity]": "DAILY"})
-            for inst in insts[: days if access == "ONGOING" else 120]:
+            for inst in insts[:120]:
                 for seg in c.get(f"/analyticsReportInstances/{inst['id']}/segments"):
                     raw = requests.get(seg["attributes"]["url"], timeout=60).content
                     text = gzip.decompress(raw).decode("utf-8")
-                    rd = csv.DictReader(io.StringIO(text), delimiter="\t")
-                    seen_cols.setdefault(kind, rd.fieldnames)
-                    for row in rd:
-                        for cn in ("Event", "Download Type", "Page Type", "Source Type", "Device"):
-                            if cn in row and len(seen_vals[(kind, cn)]) < 12:
-                                seen_vals[(kind, cn)].add(row[cn])
+                    for row in csv.DictReader(io.StringIO(text), delimiter="\t"):
                         d = row.get("Date", "").strip()
                         if not d:
                             continue
@@ -116,10 +109,13 @@ def fetch(days=14):
                                 t["downloads"] += _col(row, "counts", "count")
                         elif kind == "sessions":
                             t["active"] += _col(row, "unique devices")
-    for k, cols in seen_cols.items():
-        print(f"iOS columns [{k}]: {cols}")
-    for (k, c), vals in seen_vals.items():
-        print(f"iOS values [{k}] {c}: {sorted(vals)}")
-    totals = dict(part.get("ONE_TIME_SNAPSHOT", {}))
-    totals.update(part.get("ONGOING", {}))
+    # The two streams overlap and either can be partial for a day (a report not delivered yet), so
+    # per day and metric take the larger of the two, never a missing report's zero.
+    totals = defaultdict(dict)
+    for src in part.values():
+        for d, m in src.items():
+            for k, v in m.items():
+                totals[d][k] = max(totals[d].get(k, 0), v)
+    for d in sorted(totals)[-10:]:
+        print(f"iOS {d}: {dict(totals[d])}")
     return totals
