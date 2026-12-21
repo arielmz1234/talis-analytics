@@ -81,9 +81,11 @@ def fetch(days=14):
 
     # Each request is summed on its own; per date, ONGOING wins over the snapshot, so no day counts twice.
     part = {a: defaultdict(lambda: defaultdict(float)) for a in have}
+    seen_cols, seen_vals = {}, defaultdict(set)  # diagnostics printed at the end of the run
     for access, req_id in have.items():
         for rep in c.get(f"/analyticsReportRequests/{req_id}/reports"):
             kind = REPORTS.get(rep["attributes"]["name"])
+            print(f"iOS report [{access}]: {rep['attributes']['name']} -> {kind or 'skipped'}")
             if not kind:
                 continue
             insts = c.get(f"/analyticsReports/{rep['id']}/instances", **{"filter[granularity]": "DAILY"})
@@ -91,7 +93,12 @@ def fetch(days=14):
                 for seg in c.get(f"/analyticsReportInstances/{inst['id']}/segments"):
                     raw = requests.get(seg["attributes"]["url"], timeout=60).content
                     text = gzip.decompress(raw).decode("utf-8")
-                    for row in csv.DictReader(io.StringIO(text), delimiter="\t"):
+                    rd = csv.DictReader(io.StringIO(text), delimiter="\t")
+                    seen_cols.setdefault(kind, rd.fieldnames)
+                    for row in rd:
+                        for cn in ("Event", "Download Type", "Page Type", "Source Type", "Device"):
+                            if cn in row and len(seen_vals[(kind, cn)]) < 12:
+                                seen_vals[(kind, cn)].add(row[cn])
                         d = row.get("Date", "").strip()
                         if not d:
                             continue
@@ -109,6 +116,10 @@ def fetch(days=14):
                                 t["downloads"] += _col(row, "counts", "count")
                         elif kind == "sessions":
                             t["active"] += _col(row, "unique devices")
+    for k, cols in seen_cols.items():
+        print(f"iOS columns [{k}]: {cols}")
+    for (k, c), vals in seen_vals.items():
+        print(f"iOS values [{k}] {c}: {sorted(vals)}")
     totals = dict(part.get("ONE_TIME_SNAPSHOT", {}))
     totals.update(part.get("ONGOING", {}))
     return totals
