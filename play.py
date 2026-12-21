@@ -2,9 +2,8 @@
 
 Play writes monthly CSVs (UTF-16) into the developer's bucket, refreshed daily:
   stats/installs/installs_<pkg>_<YYYYMM>_overview.csv
-  stats/store_performance/...<pkg>_<YYYYMM>_...csv   (store listing visitors/acquisitions)
-  acquisition/retained_installers/...                 (older accounts; retention)
-File names inside the newer folders vary, so we list by prefix and match on pkg + month.
+  stats/store_performance/...<pkg>_<YYYYMM>_country.csv   (store listing visitors, all countries)
+Store impressions and day-7 retention are not in these exports (only on Play Console screens).
 """
 import csv, io, json, os
 from collections import defaultdict
@@ -26,16 +25,12 @@ def _months(n=2):
 def _read(blob):
     raw = blob.download_as_bytes()
     text = raw.decode("utf-16") if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else raw.decode("utf-8-sig")
-    rows = list(csv.DictReader(io.StringIO(text)))
-    print(f"Android columns {blob.name}: {list(rows[0].keys()) if rows else 'empty'}")
-    for r in rows[-2:]:
-        print("   sample:", dict(r))
-    return rows
+    return list(csv.DictReader(io.StringIO(text)))
 
 
 def _find(bucket, prefix, ym):
     """Blobs under prefix for this app+month; the overview file first if there is one."""
-    blobs = [b for b in bucket.list_blobs(prefix=prefix) if PKG in b.name and ym in b.name and b.name.endswith(".csv")]
+    blobs = sorted((b for b in bucket.list_blobs(prefix=prefix) if PKG in b.name and ym in b.name and b.name.endswith(".csv")), key=lambda b: b.name)
     over = [b for b in blobs if "overview" in b.name]
     return over[:1] or blobs[:1]
 
@@ -56,28 +51,17 @@ def fetch():
     creds = service_account.Credentials.from_service_account_info(json.loads(os.environ["GCP_SA_JSON"]))
     bucket = storage.Client(credentials=creds, project=creds.project_id).bucket(os.environ["PLAY_BUCKET"])
 
-    names = [b.name for b in bucket.list_blobs() if PKG in b.name]
-    print(f"Android files with {PKG}: {len(names)}")
-    for n in sorted(names)[-60:]:
-        print("  ", n)
-    totals = defaultdict(lambda: defaultdict(float))
+    totals = defaultdict(dict)
     for ym in _months():
         for b in _find(bucket, "stats/installs/", ym):
             for r in _read(b):
                 t = totals[r.get("Date", "")]
-                t["downloads"] += _num(r, "daily user installs", "install events")
-                t["active"] += _num(r, "active device installs", "total user installs")
+                t["downloads"] = t.get("downloads", 0) + _num(r, "daily user installs", "install events")
+                t["active"] = t.get("active", 0) + _num(r, "active device installs", "total user installs")
         for b in _find(bucket, "stats/store_performance/", ym):
-            print("Android store performance file:", b.name)
             for r in _read(b):
                 t = totals[r.get("Date", "")]
-                t["page_views"] += _num(r, "store listing visitors")
-        for b in _find(bucket, "acquisition/retained_installers/", ym):
-            for r in _read(b):
-                t = totals[r.get("Date", "")]
-                if not t["page_views"]:
-                    t["page_views"] += _num(r, "store listing visitors")
-                t["retained_7d"] += _num(r, "installers retained for 7 days")
+                t["page_views"] = t.get("page_views", 0) + _num(r, "store listing visitors")
     totals.pop("", None)
     if not totals:
         print("Android: no files yet. New service accounts can take up to 24h to see the bucket.")
