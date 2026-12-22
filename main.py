@@ -1,7 +1,8 @@
 """Merge both stores into one Google Sheet tab ("daily"), keeping all history (the widget shows all-time totals).
 
 Schema (one row per date x platform), stable so the widget can rely on it:
-date | platform | impressions | page_views | downloads | active | retained_7d
+date | platform | impressions | page_views | downloads | active | retained_7d | then the Android-only extras.
+New columns go at the end; the widget finds columns by name.
 """
 import json, os, sys, traceback
 
@@ -9,9 +10,11 @@ import gspread
 
 import apple, play
 
-COLS = ["date", "platform", "impressions", "page_views", "downloads", "active", "retained_7d"]
-# Metrics a store's exports do not offer at all: kept blank (shown as "not available"), never 0.
-NA = {"android": {"impressions", "retained_7d"}, "ios": {"retained_7d"}}
+COLS = ["date", "platform", "impressions", "page_views", "downloads", "active", "retained_7d",
+        "user_uninstalls", "device_installs", "device_uninstalls", "device_upgrades", "install_events",
+        "update_events", "uninstall_events", "store_acquisitions", "crashes", "anrs", "rating_day", "rating_total",
+        "acquired_devices", "first_opens", "daily_active"]  # last 3, impressions, retained_7d: Android from Play Console
+AVERAGES = {"rating_day", "rating_total"}  # the newest value wins; counts keep the larger one
 
 
 def main():
@@ -34,21 +37,20 @@ def main():
                 old = data.get((d, platform), {})
                 row = {"date": d, "platform": platform}
                 for k in COLS[2:]:
-                    vals = [int(float(v)) for v in (m.get(k), old.get(k)) if v not in ("", None)]
-                    row[k] = max(vals) if vals else ""
+                    vals = [float(v) for v in (m.get(k), old.get(k)) if v not in ("", None)]
+                    row[k] = "" if not vals else round(vals[0], 2) if k in AVERAGES else int(max(vals))
                 data[(d, platform)] = row
         except Exception:
             traceback.print_exc()
             failed.append(platform)
 
-    for r in data.values():
-        for k in NA.get(r["platform"], ()):
-            r[k] = ""
     rows = sorted(data.values(), key=lambda r: (str(r["date"]), r["platform"]))
     if ws.row_count < len(rows) + 1:
         ws.resize(rows=len(rows) + 50)
+    if ws.col_count < len(COLS):
+        ws.resize(cols=len(COLS))
     ws.clear()
-    ws.update([COLS] + [[r.get(c, 0) for c in COLS] for r in rows], "A1")
+    ws.update([COLS] + [[r.get(c, "") for c in COLS] for r in rows], "A1")
     print(f"wrote {len(rows)} rows; failed: {failed or 'none'}")
     sys.exit(1 if failed else 0)  # red run in GitHub = you get an email
 
