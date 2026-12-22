@@ -3,6 +3,7 @@
 Play writes monthly CSVs (UTF-16) into the developer's bucket, refreshed daily:
   stats/installs/installs_<pkg>_<YYYYMM>_overview.csv
   stats/store_performance/...<pkg>_<YYYYMM>_country.csv   (store listing visitors, all countries)
+  stats/ratings/..._overview.csv, stats/crashes/..._overview.csv
 Store impressions and day-7 retention are not in these exports (only on Play Console screens).
 """
 import csv, io, json, os
@@ -13,13 +14,36 @@ from google.cloud import storage
 from google.oauth2 import service_account
 
 PKG = os.environ.get("ANDROID_PACKAGE", "com.tali.notes")
+START = (2026, 10)  # the app's first month on Google Play
+
+# folder -> {our column: names of Google's column}. Counts are summed over a file's rows per day.
+COUNTS = {
+    "stats/installs/": {
+        "downloads": ("daily user installs", "install events"),
+        "active": ("active device installs", "total user installs"),
+        "user_uninstalls": ("daily user uninstalls",),
+        "device_installs": ("daily device installs",),
+        "device_uninstalls": ("daily device uninstalls",),
+        "device_upgrades": ("daily device upgrades",),
+        "install_events": ("install events",),
+        "update_events": ("update events",),
+        "uninstall_events": ("uninstall events",),
+    },
+    "stats/store_performance/": {
+        "page_views": ("store listing visitors",),
+        "store_acquisitions": ("store listing acquisitions",),
+    },
+    "stats/crashes/": {"crashes": ("daily crashes",), "anrs": ("daily anrs",)},
+}
+# Averages: taken as they are, never summed.
+AVERAGES = {"stats/ratings/": {"rating_day": ("daily average rating",), "rating_total": ("total average rating",)}}
 
 
-def _months(n=2):
-    y, m = date.today().year, date.today().month
-    for _ in range(n):
+def _months():
+    y, m = START
+    while (y, m) <= (date.today().year, date.today().month):
         yield f"{y}{m:02d}"
-        y, m = (y, m - 1) if m > 1 else (y - 1, 12)
+        y, m = (y, m + 1) if m < 12 else (y + 1, 1)
 
 
 def _read(blob):
@@ -35,16 +59,15 @@ def _find(bucket, prefix, ym):
     return over[:1] or blobs[:1]
 
 
-def _num(row, *names):
+def _num(row, names):
+    """The first of these columns that holds a number; None if there is none ("NA", empty, no column)."""
     low = {k.strip().lower(): v for k, v in row.items() if k}
     for n in names:
-        v = (low.get(n) or "").replace(",", "").replace("%", "").strip()
-        if v:
-            try:
-                return float(v)
-            except ValueError:
-                pass
-    return 0.0
+        try:
+            return float((low.get(n) or "").replace(",", "").replace("%", "").strip())
+        except ValueError:
+            pass
+    return None
 
 
 def fetch():
@@ -52,17 +75,21 @@ def fetch():
     bucket = storage.Client(credentials=creds, project=creds.project_id).bucket(os.environ["PLAY_BUCKET"])
 
     totals = defaultdict(dict)
-    for ym in _months():
-        for b in _find(bucket, "stats/installs/", ym):
-            for r in _read(b):
-                t = totals[r.get("Date", "")]
-                t["downloads"] = t.get("downloads", 0) + _num(r, "daily user installs", "install events")
-                t["active"] = t.get("active", 0) + _num(r, "active device installs", "total user installs")
-        for b in _find(bucket, "stats/store_performance/", ym):
-            for r in _read(b):
-                t = totals[r.get("Date", "")]
-                t["page_views"] = t.get("page_views", 0) + _num(r, "store listing visitors")
+    for folder, metrics in {**COUNTS, **AVERAGES}.items():
+        for ym in _months():
+            for b in _find(bucket, folder, ym):
+                rows = _read(b)
+                print(f"Android {b.name}: {len(rows)} rows, columns {list(rows[0]) if rows else []}")
+                for r in rows:
+                    t = totals[r.get("Date", "")]
+                    for k, names in metrics.items():
+                        v = _num(r, names)
+                        if v is not None:
+                            t[k] = v if folder in AVERAGES else t.get(k, 0) + v
     totals.pop("", None)
     if not totals:
         print("Android: no files yet. New service accounts can take up to 24h to see the bucket.")
+    else:
+        sums = {k: sum(m.get(k, 0) for m in totals.values()) for f in COUNTS.values() for k in f}
+        print(f"Android {min(totals)} to {max(totals)}: {sums}")
     return totals
