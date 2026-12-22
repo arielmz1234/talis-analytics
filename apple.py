@@ -62,7 +62,20 @@ def _col(row, *names):
     return 0.0
 
 
-def fetch(days=14):
+NUMBERS = {"counts", "count", "unique counts", "sessions", "total session duration", "unique devices"}
+
+
+def _metric(kind, row):
+    """Which of our metrics this line feeds, and its number."""
+    if kind == "engagement":
+        ev = row.get("Event", "").strip().lower()
+        return {"impression": "impressions", "page view": "page_views"}.get(ev), _col(row, "counts", "count")
+    if kind == "downloads":  # first-time downloads, not redownloads or updates
+        return "downloads" if "first" in row.get("Download Type", "").lower() else None, _col(row, "counts", "count")
+    return "active", _col(row, "unique devices")
+
+
+def fetch():
     c = Client()
     app = c.get("/apps", **{"filter[bundleId]": BUNDLE_ID})[0]
     app_id = app["id"]
@@ -79,7 +92,8 @@ def fetch(days=14):
             }})["id"]
             print(f"iOS: created {access} report request; Apple needs 24-48h before its data.")
 
-    # Each request is summed on its own, then merged below, so no day counts twice.
+    # Apple sends a day again in later instances, whole or with corrections. So a line of a report is known by
+    # its day and all its labels: summed inside one instance, and the largest across instances, never added twice.
     part = {a: defaultdict(lambda: defaultdict(float)) for a in have}
     for access, req_id in have.items():
         for rep in c.get(f"/analyticsReportRequests/{req_id}/reports"):
@@ -87,28 +101,21 @@ def fetch(days=14):
             if not kind:
                 continue
             insts = c.get(f"/analyticsReports/{rep['id']}/instances", **{"filter[granularity]": "DAILY"})
+            best = {}
             for inst in insts[:120]:
+                lines = defaultdict(float)
                 for seg in c.get(f"/analyticsReportInstances/{inst['id']}/segments"):
                     raw = requests.get(seg["attributes"]["url"], timeout=60).content
                     text = gzip.decompress(raw).decode("utf-8")
                     for row in csv.DictReader(io.StringIO(text), delimiter="\t"):
-                        d = row.get("Date", "").strip()
-                        if not d:
-                            continue
-                        t = part[access][d]
-                        if kind == "engagement":
-                            ev = row.get("Event", "").strip().lower()
-                            n = _col(row, "counts", "count")
-                            if ev == "impression":
-                                t["impressions"] += n
-                            elif ev == "page view":
-                                t["page_views"] += n
-                        elif kind == "downloads":
-                            dtype = row.get("Download Type", "").lower()
-                            if "first" in dtype:  # first-time downloads, not redownloads/updates
-                                t["downloads"] += _col(row, "counts", "count")
-                        elif kind == "sessions":
-                            t["active"] += _col(row, "unique devices")
+                        d, (metric, n) = row.get("Date", "").strip(), _metric(kind, row)
+                        if d and metric:
+                            labels = tuple(v for k, v in row.items() if k and k.strip().lower() not in NUMBERS)
+                            lines[(d, metric, labels)] += n
+                for key, n in lines.items():
+                    best[key] = max(best.get(key, 0), n)
+            for (d, metric, _), n in best.items():
+                part[access][d][metric] += n
     # The two streams overlap and either can be partial for a day (a report not delivered yet), so
     # per day and metric take the larger of the two, never a missing report's zero.
     totals = defaultdict(dict)
